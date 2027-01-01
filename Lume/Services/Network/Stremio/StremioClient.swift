@@ -57,19 +57,31 @@ nonisolated struct StremioLibraryItem: Codable, Equatable {
         case state
     }
 
-    /// A new library entry, stamped with `mtime` as both its creation and
+    /// A library entry written from Lume, stamped with `mtime` as its
     /// modification time.
-    init(id: String, name: String, type: String, mtime: String) {
+    ///
+    /// `carrying` is the account's existing document for the same id, when
+    /// there is one: a write replaces the whole document, so its playback state
+    /// and creation time have to be carried forward or a re-add would wipe the
+    /// user's progress.
+    init(
+        id: String,
+        name: String,
+        type: String,
+        mtime: String,
+        poster: String? = nil,
+        carrying existing: StremioLibraryItem? = nil
+    ) {
         self.id = id
         self.name = name
         self.type = type
-        poster = nil
-        posterShape = "poster"
+        self.poster = poster ?? existing?.poster
+        posterShape = existing?.posterShape ?? "poster"
         removed = false
         temp = false
-        ctime = mtime
+        ctime = existing?.ctime ?? mtime
         self.mtime = mtime
-        state = StremioLibraryState()
+        state = existing?.state ?? StremioLibraryState()
     }
 
     /// Tolerant of the fields Stremio leaves out: `posterShape` and
