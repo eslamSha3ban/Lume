@@ -189,6 +189,11 @@ final class StremioService {
     private let client = StremioClient.shared
     private var monitorTask: Task<Void, Never>?
     private var lastFingerprint: String?
+    /// TMDB lookups for titles with no IMDb id, kept for the launch.
+    private var tmdbCache: [String: StremioTMDBMatch] = [:]
+
+    /// TMDB's image host, at the poster size the app's own artwork uses.
+    private static let posterBaseURL = "https://image.tmdb.org/t/p/w500"
 
     private init() {}
 
@@ -241,6 +246,13 @@ final class StremioService {
                 await self.sync(container: container)
             }
         }
+    }
+
+    /// Starts the automatic merge for a session that was just connected, so a
+    /// first sign-in does not have to wait for the next app launch.
+    func beginAutomaticSync(container: ModelContainer) {
+        guard isConnected else { return }
+        startMonitoring(container: container)
     }
 
     // MARK: - Connect
@@ -318,11 +330,17 @@ final class StremioService {
     /// - in both: nothing to do.
     /// - here only, in the base: removed in Stremio → unfavorite it here.
     /// - here only, not in the base: added here → push it to Stremio.
-    /// - there only, in the base: unfavorited here → mark it removed there.
     /// - there only, not in the base: added in Stremio → favorite it here.
+    /// - there only, in the base: possibly unfavorited here → remove it there,
+    ///   but only when the catalog still holds the title and the catalog is not
+    ///   empty. A title missing from the favorites may simply not be in this
+    ///   catalog (another server, a dropped title, no IMDb id), and deleting it
+    ///   from Stremio on that evidence would destroy the user's library.
     ///
     /// Every branch moves the two sides towards the same state and the new
-    /// base records the result, so a merge never re-acts on its own work.
+    /// base records the result, so a merge never re-acts on its own work. The
+    /// base only ever holds ids the catalog knows, so a Stremio-only title
+    /// cannot later read as "removed here".
     private func merge(
         remote: [StremioLibraryItem],
         authKey: String,
@@ -336,7 +354,11 @@ final class StremioService {
             remoteByID[item.id] = item
         }
         let remotePresent = Set(remoteByID.filter { !$0.value.removed }.keys)
-        let local = try localFavorites(in: context)
+        let local = try await localFavorites(in: context)
+
+        // A store with no titles at all is a wipe or a mid-sync read, never a
+        // user removing everything, so nothing may be removed from it.
+        let catalogIsEmpty = try isCatalogEmpty(in: context)
 
         var summary = StremioSyncSummary()
         var toFavorite: [String] = []
@@ -350,26 +372,44 @@ final class StremioService {
             if base.contains(id) {
                 toUnfavorite.append(id)
             } else {
-                toPush.append(StremioLibraryItem(id: id, name: entry.name, type: entry.kind, mtime: stamp))
+                toPush.append(
+                    StremioLibraryItem(
+                        id: id,
+                        name: entry.name,
+                        type: entry.kind,
+                        mtime: stamp,
+                        poster: entry.poster,
+                        carrying: remoteByID[id]
+                    )
+                )
             }
         }
 
-        for id in remotePresent where local[id] == nil {
-            guard base.contains(id) else {
-                toFavorite.append(id)
-                continue
+        if !catalogIsEmpty {
+            for id in remotePresent where local[id] == nil {
+                guard base.contains(id) else {
+                    toFavorite.append(id)
+                    continue
+                }
+                // Only a title the catalog knows, and that the user unfavorited
+                // here, may be removed in Stremio. Absence from the local
+                // favorites is not evidence of a removal: the title may simply
+                // not be in this catalog, or may carry no IMDb id at all.
+                guard try isInCatalog(imdbID: id, in: context) else { continue }
+                guard var item = remoteByID[id] else { continue }
+                item.removed = true
+                item.temp = false
+                item.mtime = stamp
+                toRemoveRemotely.append(item)
             }
-            guard var item = remoteByID[id] else { continue }
-            item.removed = true
-            item.temp = false
-            item.mtime = stamp
-            toRemoveRemotely.append(item)
         }
 
         // Local side first: a pull that fails here must not leave Stremio
         // believing Lume already agrees with it.
+        var pulledIDs: Set<String> = []
         if !toFavorite.isEmpty || !toUnfavorite.isEmpty {
-            summary.pulled = favorite(toFavorite, in: context)
+            pulledIDs = favorite(toFavorite, in: context)
+            summary.pulled = pulledIDs.count
             summary.removedLocally = unfavorite(toUnfavorite, in: context)
             if context.hasChanges {
                 try context.save()
@@ -382,9 +422,11 @@ final class StremioService {
             summary.removedRemotely = toRemoveRemotely.count
         }
 
+        // Only ids the local catalog actually has may enter the base, so a
+        // Stremio-only title can never later read as "removed here".
         let localAfter = Set(local.keys)
             .subtracting(toUnfavorite)
-            .union(toFavorite)
+            .union(pulledIDs)
         let remoteAfter = remotePresent
             .subtracting(toRemoveRemotely.map(\.id))
             .union(toPush.map(\.id))
@@ -397,31 +439,171 @@ final class StremioService {
 
     // MARK: - Local library
 
-    private func localFavorites(in context: ModelContext) throws -> [String: StremioLocalEntry] {
-        var entries: [String: StremioLocalEntry] = [:]
+    private func localFavorites(in context: ModelContext) async throws -> [String: StremioLocalEntry] {
+        var candidates: [StremioLocalCandidate] = []
+        let secrets = Self.accountSecrets(in: context)
 
         let movieDescriptor = FetchDescriptor<Movie>(predicate: #Predicate { $0.isFavorite })
         for movie in try context.fetch(movieDescriptor) {
-            guard let imdb = movie.imdbId?.trimmingCharacters(in: .whitespaces), !imdb.isEmpty else { continue }
-            entries[imdb] = StremioLocalEntry(kind: "movie", name: movie.name)
+            candidates.append(
+                StremioLocalCandidate(
+                    kind: "movie",
+                    name: movie.name,
+                    imdbID: movie.imdbId?.trimmingCharacters(in: .whitespaces),
+                    tmdbID: movie.tmdbId,
+                    poster: Self.webURL(movie.streamIcon, secrets: secrets)
+                )
+            )
         }
 
         let seriesDescriptor = FetchDescriptor<Series>(predicate: #Predicate { $0.isFavorite })
         for series in try context.fetch(seriesDescriptor) {
-            guard let imdb = series.imdbId?.trimmingCharacters(in: .whitespaces), !imdb.isEmpty else { continue }
-            entries[imdb] = StremioLocalEntry(kind: "series", name: series.name)
+            candidates.append(
+                StremioLocalCandidate(
+                    kind: "series",
+                    name: series.name,
+                    imdbID: series.imdbId?.trimmingCharacters(in: .whitespaces),
+                    tmdbID: series.tmdbId,
+                    poster: Self.webURL(series.cover, secrets: secrets)
+                )
+            )
+        }
+
+        var entries: [String: StremioLocalEntry] = [:]
+        for candidate in candidates {
+            var imdb = candidate.imdbID
+            if imdb?.isEmpty == true {
+                imdb = nil
+            }
+            var poster = candidate.poster
+
+            // A title the provider gave no IMDb id for can still be matched by
+            // its TMDB id, which is also where its artwork comes from. The same
+            // lookup fills in a poster the provider did not give, or one that
+            // was dropped for carrying the account password.
+            if imdb == nil || poster == nil, let tmdbID = candidate.tmdbID {
+                let match = await tmdbMatch(kind: candidate.kind, tmdbID: tmdbID)
+                if imdb == nil {
+                    imdb = match?.imdbID
+                }
+                if poster == nil {
+                    poster = match?.poster
+                }
+            }
+
+            guard let imdb, !imdb.isEmpty else { continue }
+            entries[imdb] = StremioLocalEntry(kind: candidate.kind, name: candidate.name, poster: poster)
         }
 
         return entries
     }
 
+    /// Resolves a title's IMDb id and poster from TMDB, once per id per launch.
+    private func tmdbMatch(kind: String, tmdbID: Int) async -> StremioTMDBMatch? {
+        let client = TMDBClient.shared
+        guard client.isConfigured else { return nil }
+
+        let key = "\(kind):\(tmdbID)"
+        if let cached = tmdbCache[key] { return cached }
+
+        var imdb: String?
+        do {
+            let details: TMDBTitleDetails
+            if kind == "series" {
+                details = try await client.tvDetails(tmdbID)
+            } else {
+                details = try await client.movieDetails(tmdbID)
+            }
+            imdb = details.imdbId?.trimmingCharacters(in: .whitespaces)
+        } catch {
+            imdb = nil
+        }
+
+        let match = StremioTMDBMatch(
+            imdbID: imdb,
+            poster: await tmdbPoster(kind: kind, tmdbID: tmdbID)
+        )
+        tmdbCache[key] = match
+        return match
+    }
+
+    /// TMDB's poster for a title, at the size the app's own artwork uses.
+    /// `TMDBTitleDetails` carries no poster path, so the image comes from the
+    /// same endpoint's plain payload through the client's own `get`.
+    private func tmdbPoster(kind: String, tmdbID: Int) async -> String? {
+        let path = kind == "series" ? "/tv/\(tmdbID)" : "/movie/\(tmdbID)"
+        guard let image: StremioTMDBImage = try? await TMDBClient.shared.get(path),
+              let posterPath = image.posterPath, !posterPath.isEmpty
+        else {
+            return nil
+        }
+        return Self.posterBaseURL + posterPath
+    }
+
+    /// Whether the catalog holds a title with this IMDb id — the only evidence
+    /// that a title missing from the favorites was unfavorited rather than
+    /// never present.
+    private func isInCatalog(imdbID: String, in context: ModelContext) throws -> Bool {
+        let wanted = imdbID
+        var movieDescriptor = FetchDescriptor<Movie>(predicate: #Predicate { movie in (movie.imdbId ?? "") == wanted })
+        movieDescriptor.fetchLimit = 1
+        if try !context.fetch(movieDescriptor).isEmpty { return true }
+
+        var seriesDescriptor = FetchDescriptor<Series>(predicate: #Predicate { series in (series.imdbId ?? "") == wanted })
+        seriesDescriptor.fetchLimit = 1
+        return try !context.fetch(seriesDescriptor).isEmpty
+    }
+
+    /// A catalog with nothing in it cannot tell us anything about removals.
+    private func isCatalogEmpty(in context: ModelContext) throws -> Bool {
+        let movies = try context.fetchCount(FetchDescriptor<Movie>())
+        let series = try context.fetchCount(FetchDescriptor<Series>())
+        return movies == 0 && series == 0
+    }
+
+    /// A poster the provider supplied, if it is a plain web URL that carries no
+    /// account credential. A provider's artwork link often embeds the playlist
+    /// password, and a poster is uploaded to Stremio's servers, so a URL with
+    /// the password in it must never be sent.
+    private static func webURL(_ raw: String?, secrets: [String]) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespaces), !trimmed.isEmpty,
+              let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https"
+        else {
+            return nil
+        }
+        let lowered = trimmed.lowercased()
+        if secrets.contains(where: { lowered.contains($0.lowercased()) }) {
+            return nil
+        }
+        return trimmed
+    }
+
+    /// The playlist passwords that must never leave the device inside a poster
+    /// URL, in the plain and percent-encoded forms a provider URL may use.
+    /// Usernames are left out: a short one would match almost any URL.
+    private static func accountSecrets(in context: ModelContext) -> [String] {
+        let playlists = (try? context.fetch(FetchDescriptor<Playlist>())) ?? []
+        var secrets: [String] = []
+        for playlist in playlists {
+            let password = playlist.password.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard password.count >= 3 else { continue }
+            secrets.append(password)
+            if let encoded = password.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
+               encoded != password {
+                secrets.append(encoded)
+            }
+        }
+        return secrets
+    }
+
     /// Marks the matching catalog titles as favorites, using the same semantic
-    /// as the card menus (`isFavorite` plus the watchlist stamp). Returns how
-    /// many titles actually changed.
-    private func favorite(_ ids: [String], in context: ModelContext) -> Int {
-        guard !ids.isEmpty else { return 0 }
+    /// as the card menus (`isFavorite` plus the watchlist stamp). Returns the
+    /// ids it actually found and marked.
+    private func favorite(_ ids: [String], in context: ModelContext) -> Set<String> {
+        guard !ids.isEmpty else { return [] }
         let wanted = ids
-        var changed = 0
+        var matched: Set<String> = []
 
         let movieDescriptor = FetchDescriptor<Movie>(
             predicate: #Predicate { movie in wanted.contains(movie.imdbId ?? "") }
@@ -431,7 +613,7 @@ final class StremioService {
             if movie.addedToWatchlistDate == nil {
                 movie.addedToWatchlistDate = Date()
             }
-            changed += 1
+            matched.insert(movie.imdbId ?? "")
         }
 
         let seriesDescriptor = FetchDescriptor<Series>(
@@ -442,10 +624,10 @@ final class StremioService {
             if series.addedToWatchlistDate == nil {
                 series.addedToWatchlistDate = Date()
             }
-            changed += 1
+            matched.insert(series.imdbId ?? "")
         }
 
-        return changed
+        return matched
     }
 
     /// Clears the favorite state of the matching catalog titles with the app's
@@ -506,4 +688,29 @@ final class StremioService {
 nonisolated struct StremioLocalEntry {
     var kind: String
     var name: String
+    var poster: String?
+}
+
+/// A favorite as read from the catalog, before its IMDb id is resolved.
+nonisolated struct StremioLocalCandidate {
+    var kind: String
+    var name: String
+    var imdbID: String?
+    var tmdbID: Int?
+    var poster: String?
+}
+
+/// What TMDB knows about a title that matters here.
+nonisolated struct StremioTMDBMatch {
+    var imdbID: String?
+    var poster: String?
+}
+
+/// The one field of TMDB's plain title payload this integration needs.
+nonisolated struct StremioTMDBImage: Decodable {
+    var posterPath: String?
+
+    enum CodingKeys: String, CodingKey {
+        case posterPath = "poster_path"
+    }
 }
