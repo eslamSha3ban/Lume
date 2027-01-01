@@ -422,6 +422,12 @@ struct LumeApp: App {
                     Task { await SimklService.shared.restore() }
                     Task { await MDBListService.shared.restore() }
 
+                    // Stremio's library sync: load the stored auth key (a
+                    // keychain read, no network) and, when there is one, start
+                    // the merge that keeps favorites and the Stremio library in
+                    // step.
+                    Task { StremioService.shared.start(container: catalogContainer) }
+
                     // Restore the OpenSubtitles session (a keychain read, no
                     // network) so the in-player subtitle search can download
                     // without sending the viewer to Settings first.
