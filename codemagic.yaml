@@ -59,7 +59,7 @@ workflows:
           set -euo pipefail
           echo "Default toolchain:"
           xcodebuild -version
-          version="$(xcodebuild -version | head -1 | awk '{print $2}')"
+          version="$(xcodebuild -version | awk 'NR==1{print $2}')"
           major="${version%%.*}"
           if [ "$major" -lt 26 ]; then
             echo "Lume needs Xcode 26 or newer; this machine has $version"
@@ -112,7 +112,7 @@ workflows:
           lipo -info "$APP/Lume"
           echo "Identity (must be unchanged):"
           plutil -p "$APP/Info.plist" | grep -E 'CFBundleIdentifier|CFBundleDisplayName|CFBundleName|CFBundleShortVersionString'
-          if plutil -p "$APP/Info.plist" | grep -q '"TMDBAccessToken"'; then
+          if plutil -p "$APP/Info.plist" | grep -c '"TMDBAccessToken"' > /dev/null; then
             echo "Metadata enrichment: TMDB token present in the built app"
           else
             echo "Metadata enrichment: no TMDB token in the built app"
@@ -122,8 +122,8 @@ workflows:
           cp -R "$APP" Payload/
           zip -qry Lume.ipa Payload
           ls -lh Lume.ipa
-          unzip -l Lume.ipa | head -20
-          unzip -l Lume.ipa | grep -q 'Payload/Lume.app/Lume$'
+          unzip -l Lume.ipa | awk 'NR<=20'
+          unzip -l Lume.ipa | grep -c 'Payload/Lume.app/Lume$' > /dev/null
 
     artifacts:
       - Lume.ipa
