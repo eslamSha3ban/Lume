@@ -318,7 +318,7 @@ final class StremioService {
 
         do {
             let remote = try await client.library(authKey: credential.authKey)
-            lastSync = try merge(remote: remote, authKey: credential.authKey, container: container)
+            lastSync = try await merge(remote: remote, authKey: credential.authKey, container: container)
         } catch {
             lastSync = .failure
         }
