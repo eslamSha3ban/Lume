@@ -160,6 +160,9 @@
             let connected = await stremio.signIn(email: email, password: password)
             guard connected else { return }
             password = ""
+            // Start the background merge now, so a first sign-in does not have
+            // to wait for the next app launch.
+            stremio.beginAutomaticSync(container: modelContext.container)
             await stremio.sync(container: modelContext.container)
         }
     }
