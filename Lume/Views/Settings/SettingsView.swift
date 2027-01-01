@@ -195,7 +195,12 @@ struct SettingsView: View {
 
     /// Whether this build has credentials for any Connected Services entry.
     private var hasConnectedServices: Bool {
-        TraktService.shared.isConfigured || SimklService.shared.isConfigured || MDBListService.shared.isConfigured
+        #if os(tvOS)
+            TraktService.shared.isConfigured || SimklService.shared.isConfigured || MDBListService.shared.isConfigured
+        #else
+            // Stremio signs in with the user's own account, so it is always offered.
+            true
+        #endif
     }
 
     private func showsBadge(for category: SettingsCategory) -> Bool {

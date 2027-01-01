@@ -421,6 +421,7 @@ struct LumeApp: App {
                     // tokens, restore the username.
                     Task { await SimklService.shared.restore() }
                     Task { await MDBListService.shared.restore() }
+                    StremioSync.shared.start(container: catalogContainer)
 
                     // Restore the OpenSubtitles session (a keychain read, no
                     // network) so the in-player subtitle search can download

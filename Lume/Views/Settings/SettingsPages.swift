@@ -71,6 +71,7 @@
         @State private var trakt = TraktService.shared
         @State private var simkl = SimklService.shared
         @State private var mdblist = MDBListService.shared
+        @State private var stremio = StremioSync.shared
 
         var body: some View {
             List {
@@ -111,6 +112,16 @@
                         }
                     }
 
+
+                    NavigationLink {
+                        StremioSettingsView()
+                    } label: {
+                        serviceLabel(
+                            "Stremio",
+                            systemImage: "arrow.trianglehead.2.clockwise.rotate.90.circle",
+                            status: stremio.email
+                        )
+                    }
                 } footer: {
                     Text("Sync watched movies and episodes and show your Trakt, Simkl or MDBList watchlist on Home.")
                 }
