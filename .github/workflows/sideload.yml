@@ -1,0 +1,183 @@
+name: Sideload IPA
+
+# Builds an unsigned IPA of the app for sideloading, plus the screenshots the
+# change is reviewed on. Nothing here signs anything: the IPA is packaged with
+# signing disabled and installed with a sideloading tool.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ipa:
+    runs-on: macos-26
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      # The project references three sibling checkouts by relative path
+      # (`../LumeEngine`, `../LumeRecorder/Kit`, `../LumeCloud/LumeCloudKit`),
+      # so they have to sit next to the checkout. LumeEngine brings its own
+      # prebuilt FFmpeg.xcframework from its release, which is the supported
+      # way to consume it — its build/ pipeline is only for working on the
+      # engine itself.
+      - name: Check out the sibling packages
+        run: |
+          set -euo pipefail
+          cd ..
+          git clone --depth 1 https://github.com/bilipp/LumeEngine.git LumeEngine
+          git clone --depth 1 https://github.com/bilipp/LumeRecorder.git LumeRecorder
+          git clone --depth 1 https://github.com/bilipp/LumeCloud.git LumeCloud
+          ls -la
+
+      - name: Select Xcode
+        run: |
+          set -euo pipefail
+          echo "Default toolchain:"
+          xcodebuild -version
+          version=$(xcodebuild -version | head -1 | awk '{print $2}')
+          major=${version%%.*}
+          if [ "$major" -lt 26 ]; then
+            echo "::error::Lume needs Xcode 26 or newer; this image has $version"
+            exit 1
+          fi
+
+      - name: Cache Swift packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Developer/Lume-SharedSPM
+            ~/Library/Caches/org.swift.swiftpm
+            ~/.swiftpm
+          key: spm-${{ hashFiles('Lume.xcodeproj/project.pbxproj', 'LumeAetherBridge/Package.swift') }}
+          restore-keys: |
+            spm-
+
+      - name: Build (Sideload, unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project Lume.xcodeproj \
+            -scheme Lume \
+            -configuration Sideload \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            -clonedSourcePackagesDirPath "$HOME/Library/Developer/Lume-SharedSPM" \
+            -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            EXPANDED_CODE_SIGN_IDENTITY="" \
+            -quiet
+
+      - name: Package the IPA
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/dd/Build/Products/Sideload-iphoneos/Lume.app"
+          test -d "$APP"
+          echo "App bundle:"
+          du -sh "$APP"
+          echo "Binary:"
+          file "$APP/Lume"
+          lipo -info "$APP/Lume"
+          echo "Identity (must be unchanged):"
+          plutil -p "$APP/Info.plist" | grep -E 'CFBundleIdentifier|CFBundleDisplayName|CFBundleName|CFBundleShortVersionString'
+
+          rm -rf Payload Lume.ipa
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry Lume.ipa Payload
+          echo "IPA:"
+          ls -lh Lume.ipa
+          unzip -l Lume.ipa | head -20
+          unzip -l Lume.ipa | grep -q 'Payload/Lume.app/Lume$'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Lume-ipa
+          path: Lume.ipa
+          retention-days: 14
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release delete sideload --yes --cleanup-tag 2>/dev/null || true
+          gh release create sideload Lume.ipa \
+            --title "Lume sideload build" \
+            --notes "Unsigned Lume IPA built from ${{ github.sha }} with the Stremio library sync added. Install with Sideloadly."
+
+  screenshots:
+    runs-on: macos-26
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out the sibling packages
+        run: |
+          set -euo pipefail
+          cd ..
+          git clone --depth 1 https://github.com/bilipp/LumeEngine.git LumeEngine
+          git clone --depth 1 https://github.com/bilipp/LumeRecorder.git LumeRecorder
+          git clone --depth 1 https://github.com/bilipp/LumeCloud.git LumeCloud
+
+      - name: Cache Swift packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Developer/Lume-SharedSPM
+            ~/Library/Caches/org.swift.swiftpm
+            ~/.swiftpm
+          key: spm-${{ hashFiles('Lume.xcodeproj/project.pbxproj', 'LumeAetherBridge/Package.swift') }}
+          restore-keys: |
+            spm-
+
+      - name: Pick a simulator
+        run: |
+          set -euo pipefail
+          xcrun simctl list devices available | head -40
+          name=$(xcrun simctl list devices available | grep -m1 -E '^ +iPhone ' | sed -E 's/^ +//; s/ \(.*//')
+          test -n "$name"
+          echo "SIM_NAME=$name" >> "$GITHUB_ENV"
+          echo "Using $name"
+
+      - name: Capture screenshots
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/shots
+          xcodebuild test \
+            -project Lume.xcodeproj \
+            -scheme Lume \
+            -destination "platform=iOS Simulator,name=$SIM_NAME" \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            -clonedSourcePackagesDirPath "$HOME/Library/Developer/Lume-SharedSPM" \
+            -skipMacroValidation \
+            -only-testing:LumeUITests/StremioScreenshotTests \
+            TEST_RUNNER_SHOT_DIR=/tmp/shots \
+            -quiet
+          ls -la /tmp/shots
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: /tmp/shots
+          retention-days: 14
+
+      - name: Publish the screenshots
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ls -la /tmp/shots
+          gh release delete screenshots --yes --cleanup-tag 2>/dev/null || true
+          gh release create screenshots /tmp/shots/*.png \
+            --title "Lume Stremio screenshots" \
+            --notes "Simulator screenshots of the Stremio addition, from ${{ github.sha }}."
