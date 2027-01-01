@@ -71,6 +71,7 @@
         @State private var trakt = TraktService.shared
         @State private var simkl = SimklService.shared
         @State private var mdblist = MDBListService.shared
+        @State private var stremio = StremioService.shared
 
         var body: some View {
             List {
@@ -107,6 +108,18 @@
                                 "MDBList",
                                 systemImage: "arrow.trianglehead.2.clockwise.rotate.90.circle",
                                 status: mdblist.isConnected ? mdblist.username.map { "@\($0)" } ?? String(localized: "Connected") : nil
+                            )
+                        }
+                    }
+
+                    if stremio.isConfigured {
+                        NavigationLink {
+                            StremioIntegrationView()
+                        } label: {
+                            serviceLabel(
+                                "Stremio",
+                                systemImage: "arrow.trianglehead.2.clockwise.rotate.90.circle",
+                                status: stremio.isConnected ? (stremio.email ?? String(localized: "Connected")) : nil
                             )
                         }
                     }
