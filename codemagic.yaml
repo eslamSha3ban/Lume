@@ -16,6 +16,8 @@ workflows:
     max_build_duration: 120
     environment:
       xcode: latest
+      groups:
+        - lume
       # Set in the Codemagic UI, not here:
       #   TMDB_ACCESS_TOKEN, MDBLIST_API_KEY, MDBLIST_CLIENT_ID,
       #   TRAKT_CLIENT_ID, TRAKT_CLIENT_SECRET, SIMKL_CLIENT_ID,
