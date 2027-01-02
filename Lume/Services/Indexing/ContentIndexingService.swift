@@ -33,6 +33,27 @@ final class ContentIndexingService {
         case interrupted
     }
 
+    private static let disabledKey = "contentIndexing.disabled"
+
+    /// The Settings switch, on by default. Off stops the running pass and
+    /// starts no new one; titles already matched stay matched.
+    var isEnabled = !UserDefaults.standard.bool(forKey: ContentIndexingService.disabledKey) {
+        didSet {
+            guard isEnabled != oldValue else { return }
+            UserDefaults.standard.set(!isEnabled, forKey: Self.disabledKey)
+            let running = task
+            if isEnabled {
+                // A cancelled pass may still be winding down.
+                Task {
+                    await running?.value
+                    kick()
+                }
+            } else {
+                running?.cancel()
+            }
+        }
+    }
+
     private(set) var state: State = .idle
     private(set) var indexedCount = 0
     private(set) var totalCount = 0
@@ -124,7 +145,7 @@ final class ContentIndexingService {
     /// that re-runs every `@Query`) shouldn't fight that first browse. `task` is
     /// claimed immediately, so a second kick during the delay coalesces to a no-op.
     func kick(after delay: Duration = .zero) {
-        guard let container, task == nil, state != .unavailable else { return }
+        guard isEnabled, let container, task == nil, state != .unavailable else { return }
         let indexer = ContentIndexer(modelContainer: container)
         // `.utility` so the embedding passes (each chunk embeds a vector per
         // title) run below the UI's QoS and yield to browsing — matching
@@ -193,7 +214,8 @@ final class ContentIndexingService {
 extension ContentIndexingService {
     /// One-line status for the Settings screen.
     var statusText: LocalizedStringResource {
-        switch state {
+        guard isEnabled else { return "Off" }
+        return switch state {
         case .idle:
             "Not started"
         case .preparing:

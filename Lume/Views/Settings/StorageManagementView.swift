@@ -95,10 +95,11 @@ struct StorageManagementView: View {
                 }
 
                 Section {
+                    Toggle("Index with TMDB", isOn: $indexing.isEnabled)
                     HStack {
                         Label("Content Indexing", systemImage: "sparkles")
                         Spacer()
-                        if indexing.state == .indexing || indexing.state == .preparing {
+                        if indexing.isEnabled, indexing.state == .indexing || indexing.state == .preparing {
                             ProgressView()
                                 .controlSize(.small)
                                 .padding(.trailing, 2)

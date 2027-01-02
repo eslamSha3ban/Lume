@@ -64,21 +64,29 @@ struct StremioMerge {
         guard !ScreenOccupancy.shared.playerCoversBrowseRoot else { return false }
 
         var base: Set<String> = []
+        // The newest Stremio watch time already taken in, per title. Without it
+        // a title removed from Recently Watched here is pulled right back.
+        var seen: [String: Double] = [:]
         if let state = StremioSyncState.load(), state.playlist == prefix, state.profile == account.profileID {
             base = Set(state.favorites)
+            seen = state.watched ?? [:]
         }
 
         for (id, entry) in remote {
             guard let key = Key(id) else { continue }
             pullFavorite(id, key: key, entry: entry, prefix: prefix, base: base)
-            pullProgress(key: key, entry: entry, prefix: prefix)
+            if let date = pullProgress(key: key, entry: entry, prefix: prefix, seen: seen[id]) {
+                seen[id] = date
+            }
         }
         if context.hasChanges { try context.save() }
+        // Kept even if the upload below fails.
+        StremioSyncState(playlist: prefix, profile: account.profileID, favorites: base.sorted(), watched: seen).save()
 
         var changes: [String: [String: Any]] = [:]
         let favorites = try localFavorites(prefix: prefix, playlist: playlist)
         pushFavorites(favorites, remote: remote, base: base, prefix: prefix, changes: &changes)
-        try pushProgress(prefix: prefix, playlist: playlist, remote: remote, changes: &changes)
+        let pushed = try pushProgress(prefix: prefix, playlist: playlist, remote: remote, changes: &changes)
 
         if !changes.isEmpty {
             try await StremioAPI.put(Array(changes.values), authKey: account.authKey)
@@ -89,7 +97,8 @@ struct StremioMerge {
             let entry = changes[id] ?? remote[id]
             return entry.map { inLibrary($0) } ?? false
         }
-        StremioSyncState(playlist: prefix, profile: account.profileID, favorites: synced.sorted()).save()
+        seen.merge(pushed) { max($0, $1) }
+        StremioSyncState(playlist: prefix, profile: account.profileID, favorites: synced.sorted(), watched: seen).save()
         return true
     }
 
@@ -163,22 +172,26 @@ struct StremioMerge {
         }
     }
 
-    private func pullProgress(key: Key, entry: [String: Any], prefix: String) {
+    /// Returns the entry's watch time once its local row was found, so it isn't
+    /// applied again. Nil leaves it to be retried.
+    private func pullProgress(key: Key, entry: [String: Any], prefix: String, seen: Double?) -> Double? {
         guard key.kind != "l", let state = entry["state"] as? [String: Any],
               let date = StremioAPI.date(state["lastWatched"])
-        else { return }
+        else { return nil }
+        let watchedAt = date.timeIntervalSince1970
+        if let seen, watchedAt - seen <= 2 { return nil }
         let offset = (state["timeOffset"] as? NSNumber)?.doubleValue ?? 0
         let duration = (state["duration"] as? NSNumber)?.doubleValue ?? 0
-        guard duration > 0 else { return }
+        guard duration > 0 else { return nil }
         let position = offset / 1000
         let total = duration / 1000
         let finished = offset == 0 || offset / duration >= 0.9
 
         if key.kind == "m" {
-            guard let movie = movieRow("\(prefix)-movie-\(key.number)"),
-                  date.timeIntervalSince(movie.lastWatchedDate ?? .distantPast) > 2,
+            guard let movie = movieRow("\(prefix)-movie-\(key.number)") else { return nil }
+            guard date.timeIntervalSince(movie.lastWatchedDate ?? .distantPast) > 2,
                   offset > 0 || movie.watchProgress > 0
-            else { return }
+            else { return watchedAt }
             movie.watchProgress = offset == 0 ? total : position
             movie.isWatched = finished
             movie.lastWatchedDate = date
@@ -187,16 +200,18 @@ struct StremioMerge {
             let video = (state["video_id"] as? String ?? "").split(separator: ":").map(String.init)
             guard video.count >= 3, video[1] == "e",
                   let series = seriesRow("\(prefix)-series-\(key.number)"),
-                  let episode = series.episodes.first(where: { $0.episodeId == video[2] }),
-                  date.timeIntervalSince(episode.lastWatchedDate ?? .distantPast) > 2,
+                  let episode = series.episodes.first(where: { $0.episodeId == video[2] })
+            else { return nil }
+            guard date.timeIntervalSince(episode.lastWatchedDate ?? .distantPast) > 2,
                   offset > 0 || episode.watchProgress > 0
-            else { return }
+            else { return watchedAt }
             episode.watchProgress = offset == 0 ? total : position
             episode.isWatched = finished
             episode.lastWatchedDate = date
             if episode.durationSecs == nil { episode.durationSecs = Int(total) }
             if date > (series.lastWatchedDate ?? .distantPast) { series.lastWatchedDate = date }
         }
+        return watchedAt
     }
 
     /// Lume fetches a show's episodes only when its page is opened. Fetch them
@@ -300,7 +315,8 @@ struct StremioMerge {
         playlist: Playlist,
         remote: [String: [String: Any]],
         changes: inout [String: [String: Any]]
-    ) throws {
+    ) throws -> [String: Double] {
+        var pushed: [String: Double] = [:]
         var latest: [String: (Watched, String, String, String?)] = [:]
 
         var movies = FetchDescriptor<Movie>(
@@ -356,7 +372,9 @@ struct StremioMerge {
             // A watch-only entry has to be "temp" to show in Continue Watching.
             if flag(entry, "removed") { entry["temp"] = true }
             changes[id] = entry
+            pushed[id] = watched.date.timeIntervalSince1970
         }
+        return pushed
     }
 
     private var emptyState: [String: Any] {

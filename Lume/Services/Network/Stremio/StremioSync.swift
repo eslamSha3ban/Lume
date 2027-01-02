@@ -177,6 +177,8 @@ nonisolated struct StremioSyncState: Codable {
     var playlist: String
     var profile: UUID?
     var favorites: [String]
+    /// Newest watch time (seconds since 1970) taken in or sent, per title.
+    var watched: [String: Double]?
 
     private static var url: URL? {
         AppDataDirectory.url?.appendingPathComponent("stremio-sync.json", isDirectory: false)
