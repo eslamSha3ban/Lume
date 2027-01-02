@@ -81,8 +81,23 @@ enum StremioAPI {
         return key
     }
 
-    static func library(authKey: String) async throws -> [[String: Any]] {
-        let body: [String: Any] = ["authKey": authKey, "collection": "libraryItem", "ids": [String](), "all": true]
+    /// The id and modification time (milliseconds) of every library entry:
+    /// what changed, without downloading the entries. Takes no other options.
+    static func changeIndex(authKey: String) async throws -> [String: Double] {
+        let body: [String: Any] = ["authKey": authKey, "collection": "libraryItem"]
+        guard let rows = try await call("datastoreMeta", body) as? [[Any]] else {
+            throw Failure(errorDescription: "Stremio error")
+        }
+        var index: [String: Double] = [:]
+        for row in rows where row.count >= 2 {
+            if let id = row[0] as? String, let time = row[1] as? NSNumber { index[id] = time.doubleValue }
+        }
+        return index
+    }
+
+    /// The listed entries only.
+    static func library(ids: [String], authKey: String) async throws -> [[String: Any]] {
+        let body: [String: Any] = ["authKey": authKey, "collection": "libraryItem", "ids": ids, "all": false]
         guard let items = try await call("datastoreGet", body) as? [[String: Any]] else {
             throw Failure(errorDescription: "Stremio error")
         }

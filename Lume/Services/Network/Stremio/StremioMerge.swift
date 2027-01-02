@@ -43,7 +43,12 @@ struct StremioMerge {
         var date: Date
     }
 
-    func run() async throws {
+    /// Shows whose episodes were already asked for in this launch, so an empty
+    /// answer from the provider isn't requested again on every pass.
+    private static var requestedSeries: Set<String> = []
+
+    /// Returns false when a player opened and nothing was merged.
+    func run(cache: inout StremioCache) async throws -> Bool {
         let playlists = try context.fetch(FetchDescriptor<Playlist>(sortBy: [SortDescriptor(\.addedAt)]))
         guard let playlist = playlists.first(where: { $0.sourceType == .xtream }) else {
             throw StremioAPI.Failure(errorDescription: "Stremio sync needs an Xtream playlist.")
@@ -51,12 +56,12 @@ struct StremioMerge {
         let prefix = playlist.id.uuidString
 
         var remote: [String: [String: Any]] = [:]
-        for entry in try await StremioAPI.library(authKey: account.authKey) {
-            if let id = entry["_id"] as? String, Key(id) != nil { remote[id] = entry }
+        for (id, entry) in cache.entries where Key(id) != nil {
+            remote[id] = entry
         }
         await loadMissingEpisodes(remote, playlist: playlist)
         // The network calls above take a while; a player may have opened since.
-        guard !ScreenOccupancy.shared.playerCoversBrowseRoot else { return }
+        guard !ScreenOccupancy.shared.playerCoversBrowseRoot else { return false }
 
         var base: Set<String> = []
         if let state = StremioSyncState.load(), state.playlist == prefix, state.profile == account.profileID {
@@ -77,6 +82,7 @@ struct StremioMerge {
 
         if !changes.isEmpty {
             try await StremioAPI.put(Array(changes.values), authKey: account.authKey)
+            cache.store(Array(changes.values))
         }
 
         let synced = favorites.keys.filter { id in
@@ -84,6 +90,7 @@ struct StremioMerge {
             return entry.map { inLibrary($0) } ?? false
         }
         StremioSyncState(playlist: prefix, profile: account.profileID, favorites: synced.sorted()).save()
+        return true
     }
 
     /// A cheap summary of what the sync reads locally.
@@ -206,7 +213,9 @@ struct StremioMerge {
 
         var fetched = 0
         for (number, _) in recent where fetched < 5 {
-            guard let series = seriesRow("\(prefix)-series-\(number)"), series.episodes.isEmpty else { continue }
+            guard let series = seriesRow("\(prefix)-series-\(number)"), series.episodes.isEmpty,
+                  Self.requestedSeries.insert(series.id).inserted
+            else { continue }
             fetched += 1
             let manager = ContentSyncManager(modelContainer: container)
             guard let episodes = try? await manager.fetchEpisodes(

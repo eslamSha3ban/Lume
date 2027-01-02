@@ -31,8 +31,11 @@ final class StremioSync {
     @ObservationIgnored private var container: ModelContainer?
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var lastFingerprint = ""
-    @ObservationIgnored private var lastSync = Date.distantPast
-    @ObservationIgnored private var observingBackground = false
+    @ObservationIgnored private var lastCheck = Date.distantPast
+    /// Set until a merge completes, so a change fetched while a player was
+    /// opening is still applied later.
+    @ObservationIgnored private var needsMerge = true
+    @ObservationIgnored private var observingAppState = false
 
     private init() {}
 
@@ -45,7 +48,7 @@ final class StremioSync {
     func start(container: ModelContainer) {
         guard !LumeApp.isTestOrPreviewHost else { return }
         self.container = container
-        observeBackground()
+        observeAppState()
         guard let account = StremioAccount.load() else { return }
         email = account.email
         startLoop()
@@ -77,12 +80,16 @@ final class StremioSync {
         loop = nil
         StremioAccount.delete()
         StremioSyncState.remove()
+        StremioCache.remove()
+        needsMerge = true
         email = nil
         status = nil
         lastFingerprint = ""
     }
 
-    func syncNow() async {
+    /// Checks Stremio for changes and merges when either side changed, or
+    /// always when `force` is set.
+    func syncNow(force: Bool = true) async {
         guard !isBusy, let container, let account = StremioAccount.load() else { return }
         guard !ScreenOccupancy.shared.playerCoversBrowseRoot else { return }
         guard account.profileID == ActiveProfileStore.current else {
@@ -92,42 +99,63 @@ final class StremioSync {
         isBusy = true
         defer {
             isBusy = false
-            lastSync = Date()
+            lastCheck = Date()
         }
         do {
-            try await StremioMerge(account: account, container: container).run()
+            var cache = StremioCache.load(email: account.email)
+            if try await cache.refresh(authKey: account.authKey) {
+                needsMerge = true
+                cache.save()
+            }
+            let fingerprint = StremioMerge.fingerprint(container.mainContext)
+            if force || needsMerge || fingerprint != lastFingerprint {
+                if try await StremioMerge(account: account, container: container).run(cache: &cache) {
+                    cache.save()
+                    needsMerge = false
+                    lastFingerprint = fingerprint
+                }
+            }
             status = "Synced with Stremio ✓"
         } catch {
             status = error.localizedDescription
         }
     }
 
-    /// Checks every 20 s for a local change (no network while nothing moved) and
-    /// syncs at least every five minutes to pick up changes made elsewhere.
+    /// Every 10 s looks for a local change (no network); every 30 s asks
+    /// Stremio what changed there.
     private func startLoop() {
         loop?.cancel()
         loop = Task { [weak self] in
             // Let launch finish reconciling progress and profiles first.
-            try? await Task.sleep(for: .seconds(8))
+            try? await Task.sleep(for: .seconds(4))
             while !Task.isCancelled {
                 guard let self else { return }
                 if let container, !ScreenOccupancy.shared.playerCoversBrowseRoot {
-                    let fingerprint = StremioMerge.fingerprint(container.mainContext)
-                    if fingerprint != lastFingerprint || Date().timeIntervalSince(lastSync) > 300 {
-                        lastFingerprint = fingerprint
-                        await syncNow()
+                    let isDue = Date().timeIntervalSince(lastCheck) >= 30
+                    if isDue || StremioMerge.fingerprint(container.mainContext) != lastFingerprint {
+                        await syncNow(force: false)
                     }
                 }
-                try? await Task.sleep(for: .seconds(20))
+                try? await Task.sleep(for: .seconds(10))
             }
         }
     }
 
-    /// Sends what was just watched when the app is left, before it is suspended.
-    private func observeBackground() {
+    /// Syncs as soon as the app is opened or returned to, and sends what was
+    /// just watched when it is left, before it is suspended.
+    private func observeAppState() {
         #if canImport(UIKit)
-            guard !observingBackground else { return }
-            observingBackground = true
+            guard !observingAppState else { return }
+            observingAppState = true
+            NotificationCenter.default.addObserver(
+                forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+            ) { _ in
+                Task { @MainActor in
+                    // At launch the loop's delayed first pass covers this.
+                    guard StremioSync.shared.lastCheck != .distantPast else { return }
+                    await StremioSync.shared.syncNow()
+                }
+            }
             NotificationCenter.default.addObserver(
                 forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
             ) { _ in
